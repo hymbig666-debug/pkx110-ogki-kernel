@@ -135,7 +135,8 @@ jobs:
           sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' common/scripts/setlocalversion
 
       - name: 恢复 ccache 缓存
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache_pkx110_6.6.118
           key: ccache-pkx110-6.6.118-${{ steps.opts.outputs.root_mode }}-${{ github.sha }}
@@ -200,13 +201,13 @@ jobs:
           curl -fsSL "${UPSTREAM_PATCH_REPO}/other_patch/cve-2026-43499-rtmutex-6.6.patch" -o common/cve.patch
           (cd common && patch -p1 -F 3 < cve.patch && rm -f cve.patch)
 
-          # 2. LZ4 1.10.0 + ZSTD 1.5.7 稳定算法升级
+          # 2. LZ4 1.10.0 + ZSTD 1.5.7 稳定算法升级（严格区分 git apply rename 与模糊 patch）
           if [ "${{ steps.opts.outputs.lz4_zstd_upgrade }}" = "true" ]; then
             curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/001-lz4.patch" -o common/001-lz4.patch
             curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/lz4armv8.S" -o common/lib/lz4armv8.S
             curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/002-zstd.patch" -o common/002-zstd.patch
-            (cd common && git apply -p1 001-lz4.patch || patch -p1 -F 3 < 001-lz4.patch || true)
-            (cd common && git apply -p1 002-zstd.patch || patch -p1 -F 3 < 002-zstd.patch || true)
+            (cd common && git apply -p1 < 001-lz4.patch || true)
+            (cd common && patch -p1 -F 3 < 002-zstd.patch || true)
             rm -f common/001-lz4.patch common/002-zstd.patch
           fi
 
@@ -301,19 +302,36 @@ jobs:
           make -j$(nproc --all) \
             LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
-            KCFLAGS="-O2 -Wno-error" \
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error \
             gki_defconfig
 
+          set +e
           make -j$(nproc --all) \
             LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
-            KCFLAGS="-O2 -Wno-error" \
-            Image
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error \
+            Image 2>&1 | tee "$WORKDIR/build.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "========== 编译错误汇总（自动抽取） =========="
+            grep -n -C 2 -E "error:|fatal error:|undefined symbol|No space left|ld\.lld:" "$WORKDIR/build.log" | tail -n 80 || true
+            df -h
+            exit "$BUILD_RC"
+          fi
 
           test -f out/arch/arm64/boot/Image
           ls -lh out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m1 "Linux version 6.6"
           ccache -s
+
+      - name: 保存 ccache 缓存（即便失败也保留已编译对象）
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache_pkx110_6.6.118
+          key: ccache-pkx110-6.6.118-${{ steps.opts.outputs.root_mode }}-${{ github.sha }}
 
       - name: 打包 AnyKernel3 刷机包
         id: pkg
