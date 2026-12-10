@@ -1,0 +1,366 @@
+name: Build PKX110 SM8750 OGKI Kernel
+
+env:
+  TZ: Asia/Shanghai
+  ANDROID_VERSION: 'android15'
+  KERNEL_VERSION: '6.6'
+  SUB_VERSION: '118'
+  # 锁死一加 SM8750 原厂 OGKI 版本后缀与构建指纹，保驱动兼容与隐蔽性
+  KERNEL_NAME: 'android15-8-g29d86c5fc9dd-abogki428889875-4k'
+  KBUILD_BUILD_USER: 'kleaf'
+  KBUILD_BUILD_HOST: 'build-host'
+  KBUILD_BUILD_TIMESTAMP: 'Tue Jul  1 19:48:18 UTC 2025'
+  UPSTREAM_PATCH_REPO: 'https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8750/main'
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - '.github/workflows/build-pkx110-ogki.yml'
+  workflow_dispatch:
+    inputs:
+      root_mode:
+        description: 'Root 方案（默认 none 纯净底座配 LKM 刷 init_boot；可选内置开源 KSU）'
+        required: true
+        type: choice
+        default: 'none'
+        options:
+          - 'none'
+          - 'ksu'
+          - 'ksunext'
+          - 'bakasu'
+      susfs_enable:
+        description: '开启 SUSFS 内核级隐藏（仅内置 KSU 时生效；默认关闭保纯净与低功耗）'
+        required: true
+        type: boolean
+        default: false
+      rekernel_enable:
+        description: '开启 Re-Kernel（配合 NoActive 墓碑进一步降低后台耗电）'
+        required: true
+        type: boolean
+        default: true
+      lz4_zstd_upgrade:
+        description: '升级标准 LZ4 1.10.0 + ZSTD 1.5.7 稳定算法（不引入不稳定的 LZ4KDS）'
+        required: true
+        type: boolean
+        default: true
+      better_net:
+        description: '开启 IP_SET + IPv6 NAT（适配 box_for_root/mihomo，自动隐藏 VINTF 弹窗）'
+        required: true
+        type: boolean
+        default: true
+      baseband_guard:
+        description: '开启内核级基带保护（防止异常写入破坏关键分区）'
+        required: true
+        type: boolean
+        default: true
+      adios_enable:
+        description: '开启 ADIOS IO 调度器（默认关闭保持原厂稳定性，可按需开启）'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 解析构建参数（兼容 push 自动触发与手动触发）
+        id: opts
+        shell: bash
+        run: |
+          ROOT_MODE="${{ github.event.inputs.root_mode || 'none' }}"
+          SUSFS_ENABLE="${{ github.event.inputs.susfs_enable }}"
+          REKERNEL_ENABLE="${{ github.event.inputs.rekernel_enable }}"
+          LZ4_ZSTD="${{ github.event.inputs.lz4_zstd_upgrade }}"
+          BETTER_NET="${{ github.event.inputs.better_net }}"
+          BBG_ENABLE="${{ github.event.inputs.baseband_guard }}"
+          ADIOS_ENABLE="${{ github.event.inputs.adios_enable }}"
+
+          # push 触发时 inputs 为空，自动套用「稳、省、隐」黄金默认配置
+          [ -z "$SUSFS_ENABLE" ] && SUSFS_ENABLE="false"
+          [ -z "$REKERNEL_ENABLE" ] && REKERNEL_ENABLE="true"
+          [ -z "$LZ4_ZSTD" ] && LZ4_ZSTD="true"
+          [ -z "$BETTER_NET" ] && BETTER_NET="true"
+          [ -z "$BBG_ENABLE" ] && BBG_ENABLE="true"
+          [ -z "$ADIOS_ENABLE" ] && ADIOS_ENABLE="false"
+
+          {
+            echo "root_mode=$ROOT_MODE"
+            echo "susfs_enable=$SUSFS_ENABLE"
+            echo "rekernel_enable=$REKERNEL_ENABLE"
+            echo "lz4_zstd_upgrade=$LZ4_ZSTD"
+            echo "better_net=$BETTER_NET"
+            echo "baseband_guard=$BBG_ENABLE"
+            echo "adios_enable=$ADIOS_ENABLE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "构建参数: root=$ROOT_MODE susfs=$SUSFS_ENABLE rekernel=$REKERNEL_ENABLE lz4_zstd=$LZ4_ZSTD net=$BETTER_NET bbg=$BBG_ENABLE adios=$ADIOS_ENABLE"
+
+      - name: 释放 Runner 空间并安装编译依赖
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL &
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends aria2 binutils bc bison flex ccache libelf-dev libssl-dev python-is-python3 zip unzip
+          wait
+          df -h
+
+      - name: 并行拉取 SM8750 C16 6.6.118 OGKI 源码与 Clang 18 工具链
+        run: |
+          mkdir -p kernel_workspace
+          cd kernel_workspace
+
+          aria2c -q -s16 -x16 -k1M \
+            "https://github.com/cctv18/android_kernel_common_oneplus_sm8750/archive/refs/heads/oneplus/sm8750_b_16.0.0_oneplus_13_6.6.118.zip" \
+            -o common.zip && unzip -q common.zip && \
+            mv android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13_6.6.118 common && \
+            rm -f common.zip &
+
+          mkdir -p clang18
+          aria2c -q -s16 -x16 -k1M \
+            "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip" \
+            -o clang.zip && unzip -q clang.zip -d clang18 && rm -f clang.zip &
+
+          aria2c -q -s16 -x16 -k1M \
+            "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip" \
+            -o build-tools.zip && unzip -q build-tools.zip && rm -f build-tools.zip &
+
+          wait
+
+          # 去除 ABI 保护与 -dirty 标记
+          rm -f common/android/abi_gki_protected_exports_* || true
+          sed -i 's/ -dirty//g' common/scripts/setlocalversion
+          sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' common/scripts/setlocalversion
+
+      - name: 恢复 ccache 缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache_pkx110_6.6.118
+          key: ccache-pkx110-6.6.118-${{ steps.opts.outputs.root_mode }}-${{ github.sha }}
+          restore-keys: |
+            ccache-pkx110-6.6.118-${{ steps.opts.outputs.root_mode }}-
+            ccache-pkx110-6.6.118-
+
+      - name: 配置可选内置 KernelSU 与 SUSFS
+        id: ksu
+        run: |
+          cd kernel_workspace
+          ROOT_MODE="${{ steps.opts.outputs.root_mode }}"
+          SUSFS_ENABLE="${{ steps.opts.outputs.susfs_enable }}"
+          KSUVER="LKM"
+
+          if [ "$ROOT_MODE" = "bakasu" ]; then
+            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+            KSUVER=$(expr $(git -C KernelSU rev-list --count main) + 30700 2>/dev/null || echo "bakasu")
+          elif [ "$ROOT_MODE" = "ksunext" ]; then
+            curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+            KSUVER="ksunext"
+          elif [ "$ROOT_MODE" = "ksu" ]; then
+            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
+            KSUVER="ksu"
+          else
+            echo "纯净无内置 Root 模式（适配刷入后 LKM 修补 init_boot）"
+          fi
+
+          if [ "$ROOT_MODE" != "none" ] && [ "$SUSFS_ENABLE" = "true" ]; then
+            git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b "oki-${ANDROID_VERSION}-${KERNEL_VERSION}"
+            curl -fsSL "${UPSTREAM_PATCH_REPO}/other_patch/69_hide_stuff.patch" -o common/69_hide_stuff.patch
+            cp "susfs4ksu/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" common/
+            cp -r susfs4ksu/kernel_patches/fs/* common/fs/
+            cp -r susfs4ksu/kernel_patches/include/linux/* common/include/linux/
+            (cd common && patch -p1 -F 3 < "50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch" || true)
+            (cd common && patch -p1 -N -F 3 < 69_hide_stuff.patch || true)
+            if [ "$ROOT_MODE" = "ksu" ] && [ -f susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              cp susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch KernelSU/
+              (cd KernelSU && patch -p1 < 10_enable_susfs_for_ksu.patch || true)
+            fi
+            cat << 'EOF' >> common/arch/arm64/configs/gki_defconfig
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          EOF
+          fi
+
+          echo "ksuver=$KSUVER" >> "$GITHUB_OUTPUT"
+
+      - name: 应用稳健功耗、网络与安全补丁
+        run: |
+          cd kernel_workspace
+          DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
+
+          # 1. CVE-2026-43499 安全修复
+          curl -fsSL "${UPSTREAM_PATCH_REPO}/other_patch/cve-2026-43499-rtmutex-6.6.patch" -o common/cve.patch
+          (cd common && patch -p1 -F 3 < cve.patch && rm -f cve.patch)
+
+          # 2. LZ4 1.10.0 + ZSTD 1.5.7 稳定算法升级
+          if [ "${{ steps.opts.outputs.lz4_zstd_upgrade }}" = "true" ]; then
+            curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/001-lz4.patch" -o common/001-lz4.patch
+            curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/lz4armv8.S" -o common/lib/lz4armv8.S
+            curl -fsSL "${UPSTREAM_PATCH_REPO}/zram_patch/002-zstd.patch" -o common/002-zstd.patch
+            (cd common && git apply -p1 001-lz4.patch || patch -p1 -F 3 < 001-lz4.patch || true)
+            (cd common && git apply -p1 002-zstd.patch || patch -p1 -F 3 < 002-zstd.patch || true)
+            rm -f common/001-lz4.patch common/002-zstd.patch
+          fi
+
+          # 3. 完整保留原厂风驰/蜂鸟 OGKI + 正向省电与兼容开关
+          cat << 'EOF' >> "$DEFCONFIG"
+          CONFIG_HMBIRD_SCHED=y
+          CONFIG_RCU_LAZY=y
+          CONFIG_LRU_GEN=y
+          CONFIG_LRU_GEN_ENABLED=y
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="cubic"
+          CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_HEADERS_INSTALL=n
+          EOF
+
+          # 4. Re-Kernel（配合 NoActive 降低后台功耗）
+          if [ "${{ steps.opts.outputs.rekernel_enable }}" = "true" ]; then
+            echo "CONFIG_REKERNEL=y" >> "$DEFCONFIG"
+          fi
+
+          # 5. ADIOS IO 调度器（可选）
+          if [ "${{ steps.opts.outputs.adios_enable }}" = "true" ]; then
+            echo "CONFIG_MQ_IOSCHED_ADIOS=y" >> "$DEFCONFIG"
+            echo "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y" >> "$DEFCONFIG"
+          fi
+
+          # 6. 网络增强（适配 box_for_root/mihomo，并消除 IP6_NF_NAT VINTF 弹窗）
+          if [ "${{ steps.opts.outputs.better_net }}" = "true" ]; then
+            cat << 'EOF' >> "$DEFCONFIG"
+          CONFIG_BPF_STREAM_PARSER=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_SET=y
+          CONFIG_IP_SET=y
+          CONFIG_IP_SET_MAX=65534
+          CONFIG_IP_SET_BITMAP_IP=y
+          CONFIG_IP_SET_BITMAP_IPMAC=y
+          CONFIG_IP_SET_BITMAP_PORT=y
+          CONFIG_IP_SET_HASH_IP=y
+          CONFIG_IP_SET_HASH_IPMARK=y
+          CONFIG_IP_SET_HASH_IPPORT=y
+          CONFIG_IP_SET_HASH_IPPORTIP=y
+          CONFIG_IP_SET_HASH_IPPORTNET=y
+          CONFIG_IP_SET_HASH_IPMAC=y
+          CONFIG_IP_SET_HASH_MAC=y
+          CONFIG_IP_SET_HASH_NETPORTNET=y
+          CONFIG_IP_SET_HASH_NET=y
+          CONFIG_IP_SET_HASH_NETNET=y
+          CONFIG_IP_SET_HASH_NETPORT=y
+          CONFIG_IP_SET_HASH_NETIFACE=y
+          CONFIG_IP_SET_LIST_SET=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          EOF
+            curl -fsSL "${UPSTREAM_PATCH_REPO}/other_patch/config.patch" -o common/config.patch
+            (cd common && patch -p1 -F 3 < config.patch || true)
+            rm -f common/config.patch
+          fi
+
+          # 7. 基带防格机保护
+          if [ "${{ steps.opts.outputs.baseband_guard }}" = "true" ]; then
+            echo "CONFIG_BBG=y" >> "$DEFCONFIG"
+            (cd common && curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash)
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
+          fi
+
+          # 8. 锁死原厂 OGKI 版本后缀并关闭 defconfig 严格拦截
+          sed -i 's/check_defconfig//' common/build.config.gki
+          sed -i "\$s|echo \"\\\$res\"|echo \"-${KERNEL_NAME}\"|" common/scripts/setlocalversion
+          sed -i 's/${scm_version}//' common/scripts/setlocalversion
+          sed -i "s/-4k/-${KERNEL_NAME}/g" "$DEFCONFIG"
+          echo "CONFIG_LOCALVERSION_AUTO=n" >> "$DEFCONFIG"
+
+      - name: 编译 ARM64 OGKI 内核 Image
+        run: |
+          WORKDIR="$(pwd)"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache_pkx110_6.6.118"
+          export CCACHE_MAXSIZE="3G"
+          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_BASEDIR="$WORKDIR"
+          export CCACHE_NOHASHDIR="true"
+          export CCACHE_SLOPPINESS="file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros"
+          mkdir -p "$CCACHE_DIR"
+
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
+
+          cd kernel_workspace/common
+          make -j$(nproc --all) \
+            LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
+            KCFLAGS="-O2 -Wno-error" \
+            gki_defconfig
+
+          make -j$(nproc --all) \
+            LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache clang" LD=ld.lld HOSTLD=ld.lld O=out \
+            KCFLAGS="-O2 -Wno-error" \
+            Image
+
+          test -f out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 "Linux version 6.6"
+          ccache -s
+
+      - name: 打包 AnyKernel3 刷机包
+        id: pkg
+        run: |
+          cd kernel_workspace
+          git clone --depth=1 https://github.com/cctv18/AnyKernel3 AnyKernel3
+          rm -rf AnyKernel3/.git
+          cp common/out/arch/arm64/boot/Image AnyKernel3/Image
+
+          BUILD_DATE="$(date +'%Y%m%d-%H%M')"
+          ROOT_MODE="${{ steps.opts.outputs.root_mode }}"
+          SUSFS_TAG=""
+          [ "$ROOT_MODE" != "none" ] && [ "${{ steps.opts.outputs.susfs_enable }}" = "true" ] && SUSFS_TAG="_SUSFS"
+          ZIP_NAME="PKX110_OGKI_${KERNEL_VERSION}.${SUB_VERSION}_${ROOT_MODE}${SUSFS_TAG}_${BUILD_DATE}.zip"
+
+          (cd AnyKernel3 && zip -r "../${ZIP_NAME}" ./* >/dev/null)
+          sha256sum "${ZIP_NAME}" | tee "${ZIP_NAME}.sha256"
+
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v${KERNEL_VERSION}.${SUB_VERSION}-${ROOT_MODE}${SUSFS_TAG}-${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: 上传构建工件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.zip_name }}
+          path: |
+            kernel_workspace/${{ steps.pkg.outputs.zip_name }}
+            kernel_workspace/${{ steps.pkg.outputs.zip_name }}.sha256
+
+      - name: 发布 GitHub Release（手机直接下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag_name }}
+          name: "PKX110 OGKI ${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }} (${{ steps.opts.outputs.root_mode }})"
+          body: |
+            ### 构建信息
+            - 机型基线：OnePlus 13T (`PKX110`) / SM8750 ColorOS 16 OGKI
+            - 内核签名：`6.6.118-${{ env.KERNEL_NAME }}`（完整保留原厂风驰 `HMBIRD` 与 OGKI 钩子）
+            - Root 模式：`${{ steps.opts.outputs.root_mode }}`（`none` 模式刷入后用 LKM 修补 `init_boot`）
+            - SUSFS：`${{ steps.opts.outputs.susfs_enable }}`
+            - Re-Kernel（适配 NoActive）：`${{ steps.opts.outputs.rekernel_enable }}`
+            - LZ4 1.10.0 + ZSTD 1.5.7：`${{ steps.opts.outputs.lz4_zstd_upgrade }}`
+            - 网络增强（IP_SET + IPv6 NAT）：`${{ steps.opts.outputs.better_net }}`
+            - 基带保护（BBG）：`${{ steps.opts.outputs.baseband_guard }}`
+            - ADIOS IO 调度：`${{ steps.opts.outputs.adios_enable }}`
+
+            > 刷入前请务必先备份当前正常的 `boot` 和 `init_boot` 分区。
+          files: |
+            kernel_workspace/${{ steps.pkg.outputs.zip_name }}
+            kernel_workspace/${{ steps.pkg.outputs.zip_name }}.sha256
